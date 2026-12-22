@@ -115,6 +115,10 @@ else
     echo "Setup already completed. Skipping installation checks."
 fi
 
+# `go install` puts subfinder/assetfinder in ~/go/bin, which is often not on PATH.
+# Add it on every run, not only during first-run setup.
+export PATH="$PATH:$HOME/go/bin"
+
 # =============================================================================
 # sub_recon.sh - Automated Subdomain Reconnaissance Script
 # Usage: ./sub_recon.sh -u "example.com"
@@ -168,10 +172,11 @@ if [ -n "$DOMAIN_LIST" ]; then
         exit 1
     fi
     # Read the file line by line, skipping blank lines and #comments.
-    while read -r line; do
-        line="$(echo "$line" | tr -d '[:space:]')"   # strip whitespace
+    # `|| [ -n "$line" ]` keeps the last line when the file has no trailing newline.
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"                            # drop #comments (whole-line or inline)
+        line="$(printf '%s' "$line" | tr -d '[:space:]')"   # strip whitespace and \r
         [ -z "$line" ] && continue
-        case "$line" in \#*) continue ;; esac
         TARGETS+=("$line")
     done < "$DOMAIN_LIST"
 fi
@@ -196,68 +201,101 @@ else
 fi
 
 # ── Recon routine (runs once per target domain) ───────────────────────────────
+# Normalise raw tool output: one lowercase hostname per line, no "*." wildcard
+# prefix, no blank lines. Sublist3r sometimes joins hosts with "<BR>".
+normalize_subs() {
+    awk '{ gsub(/<[Bb][Rr]>/, "\n"); print }' "$@" 2>/dev/null \
+        | tr -d '\r' \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^\*\.//' \
+        | grep -v '^$'
+}
+
 run_recon() {
     local DOMAIN="$1"
 
-    # Clean domain for filename creation (strip scheme/trailing slash, dots -> _)
-    local CLEAN_DOMAIN
-    CLEAN_DOMAIN=$(echo "$DOMAIN" \
-        | sed 's|^https\?://||' \
-        | sed 's|/$||' \
-        | tr '.' '_')
+    # Bare host for the tools and the filename: strip scheme, path, port and
+    # trailing dot ("https://Tesla.com/" -> "tesla.com").
+    local HOST
+    HOST=$(printf '%s' "$DOMAIN" \
+        | sed -E 's#^[a-zA-Z]+://##; s#[/?\#].*$##; s#:[0-9]+$##; s#\.$##' \
+        | tr '[:upper:]' '[:lower:]')
+
+    if [ -z "$HOST" ]; then
+        echo "[!] Skipping invalid target: $DOMAIN"
+        return
+    fi
+
+    # Clean domain for filename creation (dots -> _)
+    local CLEAN_DOMAIN="${HOST//./_}"
 
     # Per-domain output file; cleared so we start fresh each run.
     local OUTPUT_FILE="$OUTPUT_DIR/${CLEAN_DOMAIN}.txt"
     > "$OUTPUT_FILE"
 
+    # Each tool writes to its own scratch file so per-tool counts are accurate.
+    local TMP_DIR
+    TMP_DIR=$(mktemp -d)
+
     echo ""
     echo "============================================="
-    echo "   Subdomain Recon  |  Target: $DOMAIN"
+    echo "   Subdomain Recon  |  Target: $HOST"
     echo "============================================="
     echo ""
 
     # ── 1. Subfinder ──────────────────────────────────────────────────────────
-    echo "[*] Running subfinder on $DOMAIN ..."
-    # -d : target domain | -silent : only output subdomains, no noise
-    subfinder -d "$DOMAIN" -silent >> "$OUTPUT_FILE" 2>/dev/null
+    echo "[*] Running subfinder on $HOST ..."
+    if command -v subfinder >/dev/null 2>&1; then
+        # -d : target domain | -silent : only output subdomains, no noise
+        subfinder -d "$HOST" -silent > "$TMP_DIR/subfinder.raw" 2>/dev/null
+    else
+        echo "[!] subfinder not found on PATH -- skipped. Delete $SETUP_FLAG to reinstall."
+    fi
+    normalize_subs "$TMP_DIR/subfinder.raw" | sort -u > "$TMP_DIR/subfinder.txt"
     local SUBFINDER_COUNT
-    SUBFINDER_COUNT=$(wc -l < "$OUTPUT_FILE")
+    SUBFINDER_COUNT=$(wc -l < "$TMP_DIR/subfinder.txt")
     echo "[+] subfinder found  : $SUBFINDER_COUNT subdomains"
     echo ""
 
     # ── 2. Assetfinder ────────────────────────────────────────────────────────
-    echo "[*] Running assetfinder on $DOMAIN ..."
-    # --subs-only : only return subdomains (skip related/wildcard entries)
-    assetfinder --subs-only "$DOMAIN" >> "$OUTPUT_FILE" 2>/dev/null
-    local TOTAL_AFTER_ASSET ASSETFINDER_COUNT
-    TOTAL_AFTER_ASSET=$(wc -l < "$OUTPUT_FILE")
-    ASSETFINDER_COUNT=$((TOTAL_AFTER_ASSET - SUBFINDER_COUNT))
+    echo "[*] Running assetfinder on $HOST ..."
+    if command -v assetfinder >/dev/null 2>&1; then
+        # --subs-only : only return subdomains (skip related/wildcard entries)
+        assetfinder --subs-only "$HOST" > "$TMP_DIR/assetfinder.raw" 2>/dev/null
+    else
+        echo "[!] assetfinder not found on PATH -- skipped. Delete $SETUP_FLAG to reinstall."
+    fi
+    normalize_subs "$TMP_DIR/assetfinder.raw" | sort -u > "$TMP_DIR/assetfinder.txt"
+    local ASSETFINDER_COUNT
+    ASSETFINDER_COUNT=$(wc -l < "$TMP_DIR/assetfinder.txt")
     echo "[+] assetfinder found: $ASSETFINDER_COUNT subdomains"
     echo ""
 
     # ── 3. Sublist3r ──────────────────────────────────────────────────────────
-    echo "[*] Running sublist3r on $DOMAIN ..."
-    # Sublist3r is noisy on stdout; silence it and read results from its -o file.
-    sublist3r -d "$DOMAIN" -o /tmp/sublist3r_tmp.txt > /dev/null 2>&1
-    if [ -f /tmp/sublist3r_tmp.txt ]; then
-        cat /tmp/sublist3r_tmp.txt >> "$OUTPUT_FILE"
-        rm /tmp/sublist3r_tmp.txt   # clean up the temp file
+    echo "[*] Running sublist3r on $HOST ..."
+    if command -v sublist3r >/dev/null 2>&1; then
+        # Sublist3r is noisy on stdout; silence it and read results from its -o file.
+        sublist3r -d "$HOST" -o "$TMP_DIR/sublist3r.raw" > /dev/null 2>&1
+    else
+        echo "[!] sublist3r not found on PATH -- skipped. Delete $SETUP_FLAG to reinstall."
     fi
-    local TOTAL_AFTER_SUB SUBLIST3R_COUNT
-    TOTAL_AFTER_SUB=$(wc -l < "$OUTPUT_FILE")
-    SUBLIST3R_COUNT=$((TOTAL_AFTER_SUB - TOTAL_AFTER_ASSET))
+    normalize_subs "$TMP_DIR/sublist3r.raw" | sort -u > "$TMP_DIR/sublist3r.txt"
+    local SUBLIST3R_COUNT
+    SUBLIST3R_COUNT=$(wc -l < "$TMP_DIR/sublist3r.txt")
     echo "[+] sublist3r found  : $SUBLIST3R_COUNT subdomains"
     echo ""
 
     # ── Deduplication ─────────────────────────────────────────────────────────
     # All three tools may overlap; sort -u keeps one copy of each subdomain.
-    sort -u "$OUTPUT_FILE" -o "$OUTPUT_FILE"
+    sort -u "$TMP_DIR/subfinder.txt" "$TMP_DIR/assetfinder.txt" "$TMP_DIR/sublist3r.txt" \
+        -o "$OUTPUT_FILE"
+    rm -rf "$TMP_DIR"   # clean up the scratch files
 
     # ── Per-domain Summary ────────────────────────────────────────────────────
     local TOTAL_UNIQUE
     TOTAL_UNIQUE=$(wc -l < "$OUTPUT_FILE")
     echo "============================================="
-    echo "   Recon Complete!  |  $DOMAIN"
+    echo "   Recon Complete!  |  $HOST"
     echo "---------------------------------------------"
     echo "   subfinder    : $SUBFINDER_COUNT"
     echo "   assetfinder  : $ASSETFINDER_COUNT"
